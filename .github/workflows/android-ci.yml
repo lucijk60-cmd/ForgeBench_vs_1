@@ -21,7 +21,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
+
+      # The repo has no gradlew / gradle-wrapper.jar, so install the Gradle version pinned in
+      # gradle/wrapper/gradle-wrapper.properties directly.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
       - name: Restore google-services.json from Secret (if configured)
         env:
@@ -31,14 +37,20 @@ jobs:
             echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > app/google-services.json
           fi
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew || true
+      # debug.keystore is git-ignored but app/build.gradle.kts signs debug builds with it.
+      - name: Create debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: gradle :app:testDebugUnitTest --no-daemon
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
