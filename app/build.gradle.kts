@@ -16,7 +16,8 @@ android {
     applicationId = "com.aistudio.forgebench.qrzxmk"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
+    // CI builds get an increasing versionCode so each APK installs as an update over the last one.
+    versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
