@@ -24,11 +24,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
       # The repo has no gradlew / gradle-wrapper.jar, so install the Gradle version pinned in
       # gradle/wrapper/gradle-wrapper.properties directly.
@@ -43,18 +43,23 @@ jobs:
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON_B64" ]; then
             echo "$GOOGLE_SERVICES_JSON_B64" | base64 --decode > app/google-services.json
+          elif [ -f app/google-services.json ]; then
+            echo "Using committed app/google-services.json"
           else
-            echo "::warning title=Firebase not configured::Secret GOOGLE_SERVICES_JSON_B64 is not set. The APK builds, but Firebase (sign-in, Firestore, AI) will not work at runtime."
+            echo "::warning title=Firebase not configured::Neither app/google-services.json nor secret GOOGLE_SERVICES_JSON_B64 is set. Firebase (sign-in, Firestore, AI) will not work at runtime."
           fi
 
-      # Normally committed (it is the public, well-known Android debug key). Only generate one if
-      # it is missing so the build never fails on signing.
+      # Restore the registered debug keystore from base64 if present so Google Sign-In SHA-1 matches.
       - name: Ensure debug keystore
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
-              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+            if [ -f debug.keystore.base64 ]; then
+              base64 --decode debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -keystore debug.keystore -storepass android -keypass android \
+                -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
       - name: Run unit tests
