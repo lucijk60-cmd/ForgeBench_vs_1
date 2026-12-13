@@ -29,7 +29,7 @@ object CliDispatcher {
         return when (cmd) {
             "help", "?" -> CliAction.Output(
                 """
-                ForgeBench CLI (main.rs -> session.rs -> tool.rs)
+                lm ai CLI (main.rs -> session.rs -> tool.rs)
                 Commands:
                   status              Show active WorkflowSession & ProjectState
                   tools               List registered modules in tool.rs

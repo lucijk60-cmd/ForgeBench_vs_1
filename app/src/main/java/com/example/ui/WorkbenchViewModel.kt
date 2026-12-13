@@ -13,6 +13,9 @@ import com.example.data.RenderInspectRequest
 import com.example.engine.CliAction
 import com.example.engine.CliDispatcher
 import com.example.engine.InspectionEngine
+import com.example.inspection.EvidenceLedger
+import com.example.inspection.InspectionTools
+import com.example.inspection.OriginalTarget
 import com.example.model.BuildCheckStatus
 import com.example.model.CliLine
 import com.example.model.DiagramNodeId
@@ -25,6 +28,15 @@ import com.example.model.TargetInspectionResult
 import com.example.model.WorkbenchDestination
 import com.example.model.WorkbenchSettings
 import com.example.model.WorkflowSession
+import com.example.reconstruction.AiProviders
+import com.example.reconstruction.BuildChecks
+import com.example.reconstruction.RebuildWorkflow
+import com.example.workflow.ProjectStateManager
+import com.example.workflow.SessionEngine
+import com.example.workflow.SettingsManager
+import com.example.workflow.TargetManager
+import com.example.workflow.ToolRegistry
+import com.example.workflow.WorkspaceManager
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -63,6 +75,20 @@ class WorkbenchViewModel(
     private val currentUserId: String
 ) : ViewModel() {
 
+    val sessionEngine: SessionEngine = SessionEngine(
+        targetManager = TargetManager(repository),
+        projectState = ProjectStateManager(repository),
+        workspace = WorkspaceManager(repository),
+        settings = SettingsManager(repository),
+        toolRegistry = ToolRegistry(),
+        inspectionTools = InspectionTools(),
+        evidenceLedger = EvidenceLedger(repository),
+        rebuildWorkflow = RebuildWorkflow(
+            aiProviders = AiProviders(aiProvider),
+            buildChecks = BuildChecks()
+        )
+    )
+
     val sessionsState: StateFlow<UiState<List<WorkflowSession>>> = repository.observeSessions(currentUserId)
         .map<List<WorkflowSession>, UiState<List<WorkflowSession>>> { UiState.Success(it) }
         .catch { error ->
@@ -97,7 +123,7 @@ class WorkbenchViewModel(
                     preferredModel = "gemini-4-hydrogen",
                     thinkingDepth = "LOW",
                     renderBackendUrl = "",
-                    githubRepoSlug = "",
+                    githubRepoSlug = "lucijk60-cmd/forgebench_vs_1",
                     autoRecordEvidence = true
                 )
             )
@@ -130,7 +156,7 @@ class WorkbenchViewModel(
             CliLine(
                 id = 1L,
                 prompt = "forge --version",
-                output = "ForgeBench Workflow Engine v1.0 (session.rs | deep.rs | providers.rs | testing.rs)\nType 'help' for interactive commands."
+                output = "lm ai Workflow Engine v1.0 (session.rs | deep.rs | providers.rs | testing.rs)\nType 'help' for interactive commands."
             )
         )
     )

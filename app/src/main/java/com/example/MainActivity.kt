@@ -194,7 +194,7 @@ fun WorkbenchRoot(
                 CenterAlignedTopAppBar(
                     title = {
                         Text(
-                            text = activeSession?.name ?: "ForgeBench",
+                            text = activeSession?.name ?: "lm ai",
                             style = MaterialTheme.typography.titleLarge
                         )
                     },

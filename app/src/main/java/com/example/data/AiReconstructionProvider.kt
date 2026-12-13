@@ -52,7 +52,7 @@ class AiReconstructionProvider {
 
     private val systemPrompt = content {
         text(
-            "You are the ForgeBench Coding Agent and Rebuild Workflow engine (providers.rs + mod.rs). " +
+            "You are the lm ai Coding Agent and Rebuild Workflow engine (providers.rs + mod.rs). " +
                 "Given binary/source inspection evidence (format headers, SHA-256, entropy, strings, disassembly) " +
                 "and a user change or reconstruction request, produce clean, well-structured, authentic code " +
                 "and concise technical rationale. Never invent fake hardware readings."

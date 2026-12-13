@@ -1,4 +1,4 @@
-name: ForgeBench Android & Backend CI
+name: lm ai Android & Backend CI
 
 on:
   push:

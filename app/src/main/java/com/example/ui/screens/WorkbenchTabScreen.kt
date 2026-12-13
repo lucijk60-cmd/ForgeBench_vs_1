@@ -470,7 +470,7 @@ pub fn inspect_target(bytes: &[u8]) -> InspectionReport {
 
 private val JSON_MANIFEST_SAMPLE = """
 {
-  "workbench": "ForgeBench",
+  "workbench": "lm ai",
   "engine": "session.rs",
   "modules": ["target.rs", "project.rs", "workspace.rs", "settings.rs", "tool.rs"],
   "providers": ["firebase_ai_logic", "render_worker"]

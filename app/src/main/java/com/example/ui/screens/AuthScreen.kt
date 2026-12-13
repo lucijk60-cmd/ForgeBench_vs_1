@@ -123,7 +123,7 @@ fun AuthScreen(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Filled.AccountTree,
-                        contentDescription = "ForgeBench workflow emblem",
+                        contentDescription = "lm ai workflow emblem",
                         tint = CyanUiZone,
                         modifier = Modifier.size(40.dp)
                     )
@@ -135,7 +135,7 @@ fun AuthScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "ForgeBench",
+                    text = "lm ai",
                     style = MaterialTheme.typography.displaySmall,
                     color = MaterialTheme.colorScheme.onBackground
                 )

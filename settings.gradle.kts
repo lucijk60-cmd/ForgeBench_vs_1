@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ForgeBench"
+rootProject.name = "lm ai"
 
 include(":app")

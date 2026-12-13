@@ -12,7 +12,7 @@ app.use(express.json({ limit: "2mb" }));
 app.get("/api/health", (_req, res) => {
   res.json({
     status: "ok",
-    service: "forgebench-render-worker",
+    service: "lm-ai-render-worker",
     runtime: `node-${process.version}`,
     uptimeSeconds: Math.round(process.uptime()),
   });

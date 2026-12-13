@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Dns
@@ -39,6 +42,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -63,12 +67,13 @@ fun SettingsTabScreen(
     onPingRender: () -> Unit,
     onSignOut: () -> Unit
 ) {
+    val context = LocalContext.current
     val loaded = (settingsState as? UiState.Success)?.data
 
     var preferredModel by remember { mutableStateOf("gemini-4-hydrogen") }
     var thinkingDepth by remember { mutableStateOf("LOW") }
     var renderUrl by remember { mutableStateOf("") }
-    var githubRepo by remember { mutableStateOf("") }
+    var githubRepo by remember { mutableStateOf("lucijk60-cmd/forgebench_vs_1") }
     var autoRecord by remember { mutableStateOf(true) }
 
     LaunchedEffect(loaded) {
@@ -76,7 +81,7 @@ fun SettingsTabScreen(
             preferredModel = loaded.preferredModel
             thinkingDepth = loaded.thinkingDepth
             renderUrl = loaded.renderBackendUrl
-            githubRepo = loaded.githubRepoSlug
+            githubRepo = loaded.githubRepoSlug.ifBlank { "lucijk60-cmd/forgebench_vs_1" }
             autoRecord = loaded.autoRecordEvidence
         }
     }
@@ -177,7 +182,7 @@ fun SettingsTabScreen(
                     value = renderUrl,
                     onValueChange = { renderUrl = it },
                     label = { Text("Render.com Backend URL (optional)") },
-                    placeholder = { Text("https://forgebench-backend.onrender.com") },
+                    placeholder = { Text("https://lm-ai-render-worker.onrender.com") },
                     singleLine = true,
                     leadingIcon = { Icon(Icons.Filled.Dns, contentDescription = null) },
                     modifier = Modifier
@@ -189,7 +194,7 @@ fun SettingsTabScreen(
                     value = githubRepo,
                     onValueChange = { githubRepo = it },
                     label = { Text("GitHub Repository (owner/repo)") },
-                    placeholder = { Text("yourname/forgebench-android") },
+                    placeholder = { Text("lucijk60-cmd/forgebench_vs_1") },
                     singleLine = true,
                     leadingIcon = { Icon(Icons.Filled.Code, contentDescription = null) },
                     modifier = Modifier
@@ -252,15 +257,33 @@ fun SettingsTabScreen(
         ) {
             Column(
                 modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("GitHub Actions CI & Render Backend Included", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text("GitHub Actions CI & Render Backend", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    text = "• .github/workflows/android-ci.yml builds Debug/Release APKs and runs unit tests automatically on push.\n" +
-                        "• backend-render/ contains the complete Node.js/Express Render worker + render.yaml blueprint ready to deploy to Render.com.",
+                    text = "• .github/workflows/android-ci.yml builds Debug APKs and runs unit tests on push.\n" +
+                        "• backend-render/server.js exposes /api/health, /api/inspect, and /api/rebuild-check for Render.com.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                val cleanSlug = githubRepo.trim().ifBlank { "lucijk60-cmd/forgebench_vs_1" }
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://github.com/$cleanSlug/actions")
+                        )
+                        context.startActivity(intent)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("open_github_actions_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open GitHub Actions", modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open GitHub Actions ($cleanSlug)")
+                }
             }
         }
 
