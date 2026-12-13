@@ -273,7 +273,8 @@ fun SettingsTabScreen(
                             Intent.ACTION_VIEW,
                             Uri.parse("https://github.com/$cleanSlug/actions")
                         )
-                        context.startActivity(intent)
+                        // No browser installed would otherwise crash with ActivityNotFoundException.
+                        runCatching { context.startActivity(intent) }
                     },
                     modifier = Modifier
                         .fillMaxWidth()

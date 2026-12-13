@@ -292,11 +292,13 @@ class WorkbenchViewModel(
         }
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
-            val inspection = _currentInspection.value ?: sessionEngine.inspectText(
-                session.targetName,
-                session.reconstructedCode.ifBlank { "// Target: ${session.targetName}\n// SHA-256: ${session.targetSha256}\nfn main() { println!(\"${session.name}\"); }" }
-            ).inspection ?: return@launch
-            _currentInspection.value = inspection
+            // The original bytes are not persisted, so without a loaded inspection there is nothing
+            // authentic to re-analyze. Never fabricate a stand-in: it would be recorded as evidence
+            // with a hash that doesn't match the target.
+            val inspection = _currentInspection.value ?: run {
+                _statusBanner.value = "Original file isn't loaded. Re-import '${session.targetName}' from the Workbench tab to inspect it again."
+                return@launch
+            }
             sessionEngine.projectState.transitionPhase(
                 userId = currentUserId,
                 sessionId = session.id,
@@ -561,7 +563,9 @@ class WorkbenchViewModel(
 
     private fun appendCli(prompt: String, output: String, isError: Boolean = false) {
         _cliHistory.update { current ->
-            (current + CliLine(System.currentTimeMillis(), prompt, output, isError)).takeLast(40)
+            // CliLine.id is the LazyColumn key; two commands in the same millisecond would crash it.
+            val id = maxOf(System.currentTimeMillis(), (current.lastOrNull()?.id ?: 0L) + 1L)
+            (current + CliLine(id, prompt, output, isError)).takeLast(40)
         }
     }
 
