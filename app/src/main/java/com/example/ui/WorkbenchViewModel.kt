@@ -39,6 +39,7 @@ import com.example.workflow.ToolRegistry
 import com.example.workflow.WorkspaceManager
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +51,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "WorkbenchVM"
 private const val STOP_TIMEOUT_MILLIS = 5000L
@@ -170,7 +172,22 @@ class WorkbenchViewModel(
 
     private var rebuildJob: Job? = null
 
+    /**
+     * Bumped whenever the active session changes. The inspection buffer and AI stream belong to a
+     * single session, so a rebuild that finishes after a switch must not overwrite the new session's state.
+     */
+    private var sessionEpoch = 0
+
+    private fun resetSessionScopedState() {
+        sessionEpoch++
+        _currentInspection.value = null
+        _aiStreamState.value = AiStreamState.Idle
+    }
+
     fun selectSession(sessionId: String) {
+        if (_selectedSessionId.value != sessionId) {
+            resetSessionScopedState()
+        }
         _selectedSessionId.value = sessionId
     }
 
@@ -206,7 +223,10 @@ class WorkbenchViewModel(
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
             try {
-                val target = sessionEngine.inspectUri(contentResolver, uri)
+                // File IO + hashing must not run on the main thread.
+                val target = withContext(Dispatchers.IO) {
+                    sessionEngine.inspectUri(contentResolver, uri)
+                }
                 val inspection = target.inspection ?: return@launch
                 _currentInspection.value = inspection
                 val sessionName = inspection.targetName.substringBeforeLast('.').ifBlank { "Imported Target" }
@@ -272,11 +292,13 @@ class WorkbenchViewModel(
         }
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
-            val inspection = _currentInspection.value ?: sessionEngine.inspectText(
-                session.targetName,
-                session.reconstructedCode.ifBlank { "// Target: ${session.targetName}\n// SHA-256: ${session.targetSha256}\nfn main() { println!(\"${session.name}\"); }" }
-            ).inspection ?: return@launch
-            _currentInspection.value = inspection
+            // The original bytes are not persisted, so without a loaded inspection there is nothing
+            // authentic to re-analyze. Never fabricate a stand-in: it would be recorded as evidence
+            // with a hash that doesn't match the target.
+            val inspection = _currentInspection.value ?: run {
+                _statusBanner.value = "Original file isn't loaded. Re-import '${session.targetName}' from the Workbench tab to inspect it again."
+                return@launch
+            }
             sessionEngine.projectState.transitionPhase(
                 userId = currentUserId,
                 sessionId = session.id,
@@ -344,6 +366,7 @@ class WorkbenchViewModel(
             return
         }
         rebuildJob?.cancel()
+        val epoch = sessionEpoch
         rebuildJob = viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.REBUILD_WORKFLOW
             _aiStreamState.value = AiStreamState.Loading
@@ -370,10 +393,10 @@ class WorkbenchViewModel(
                     preferFastLite = preferFastLite
                 ).collect { chunked ->
                     latestCode = chunked
-                    _aiStreamState.value = AiStreamState.Streaming(chunked)
+                    if (epoch == sessionEpoch) _aiStreamState.value = AiStreamState.Streaming(chunked)
                 }
 
-                _aiStreamState.value = AiStreamState.Success(latestCode)
+                if (epoch == sessionEpoch) _aiStreamState.value = AiStreamState.Success(latestCode)
                 sessionEngine.workspace.saveReconstructedArtifact(
                     userId = currentUserId,
                     sessionId = session.id,
@@ -394,12 +417,23 @@ class WorkbenchViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI rebuild timed out", e)
-                _aiStreamState.value = AiStreamState.Error("AI reconstruction timed out. Please try again.")
+                if (epoch == sessionEpoch) {
+                    _aiStreamState.value = AiStreamState.Error("AI reconstruction timed out. Please try again.")
+                }
+                // Don't leave the session stuck in RECONSTRUCTING in Firestore.
+                sessionEngine.projectState.transitionPhase(
+                    userId = currentUserId,
+                    sessionId = session.id,
+                    phase = ProjectPhase.FAILED,
+                    activeTool = "mod.rs"
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI rebuild failed", e)
-                _aiStreamState.value = AiStreamState.Error(e.localizedMessage ?: "AI reconstruction failed.")
+                if (epoch == sessionEpoch) {
+                    _aiStreamState.value = AiStreamState.Error(e.localizedMessage ?: "AI reconstruction failed.")
+                }
                 sessionEngine.projectState.transitionPhase(
                     userId = currentUserId,
                     sessionId = session.id,
@@ -529,7 +563,9 @@ class WorkbenchViewModel(
 
     private fun appendCli(prompt: String, output: String, isError: Boolean = false) {
         _cliHistory.update { current ->
-            (current + CliLine(System.currentTimeMillis(), prompt, output, isError)).takeLast(40)
+            // CliLine.id is the LazyColumn key; two commands in the same millisecond would crash it.
+            val id = maxOf(System.currentTimeMillis(), (current.lastOrNull()?.id ?: 0L) + 1L)
+            (current + CliLine(id, prompt, output, isError)).takeLast(40)
         }
     }
 
@@ -581,8 +617,14 @@ class WorkbenchViewModel(
     fun deleteSession(sessionId: String) {
         viewModelScope.launch {
             repository.deleteSession(currentUserId, sessionId).onSuccess {
-                if (_selectedSessionId.value == sessionId) {
+                val wasActive = _selectedSessionId.value == sessionId
+                if (wasActive) {
                     _selectedSessionId.value = null
+                }
+                // Deleting the active session (or the implicit first one when nothing is selected)
+                // changes which session is active, so its inspection/AI state no longer applies.
+                if (wasActive || _selectedSessionId.value == null) {
+                    resetSessionScopedState()
                 }
                 _statusBanner.value = "Session deleted."
             }

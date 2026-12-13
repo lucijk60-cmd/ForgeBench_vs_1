@@ -8,12 +8,14 @@ import com.example.model.DisassemblyLine
 import com.example.model.TargetFormat
 import com.example.model.TargetInspectionResult
 import com.example.model.ToolDescriptor
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import kotlin.math.log2
 
 object InspectionEngine {
 
     private const val MAX_INSPECT_BYTES = 512 * 1024 // 512 KB cap for responsive on-device analysis
+    private const val STREAM_BUFFER_BYTES = 64 * 1024
 
     val toolRegistry: List<ToolDescriptor> = listOf(
         ToolDescriptor("deep.rs", "Inspection Tools", "Inspection", "Orchestrates binary/source target inspection"),
@@ -25,25 +27,49 @@ object InspectionEngine {
         ToolDescriptor("testing.rs", "Build Checks", "AI & Rebuild", "Compares reconstructed output against original target evidence")
     )
 
+    /**
+     * Streams the whole file once: the SHA-256 and size cover every byte (the evidence ledger must
+     * identify the real target), while only the first [MAX_INSPECT_BYTES] are kept for analysis.
+     * A single InputStream.read() may return fewer bytes than requested, so we always loop to EOF.
+     */
     fun inspectUri(contentResolver: ContentResolver, uri: Uri): TargetInspectionResult {
         val fileName = resolveFileName(contentResolver, uri) ?: "imported_target.bin"
-        val bytes = contentResolver.openInputStream(uri)?.use { stream ->
-            val buffer = ByteArray(MAX_INSPECT_BYTES)
-            val read = stream.read(buffer)
-            if (read <= 0) ByteArray(0) else buffer.copyOf(read)
-        } ?: ByteArray(0)
-        return inspectBytes(fileName, bytes)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val head = ByteArrayOutputStream()
+        var total = 0L
+        contentResolver.openInputStream(uri)?.use { stream ->
+            val buffer = ByteArray(STREAM_BUFFER_BYTES)
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+                val room = MAX_INSPECT_BYTES - head.size()
+                if (room > 0) head.write(buffer, 0, minOf(read, room))
+                total += read
+            }
+        }
+        return inspectBytes(
+            targetName = fileName,
+            bytes = head.toByteArray(),
+            totalSizeBytes = total,
+            sha256Override = toHex(digest.digest())
+        )
     }
 
     fun inspectTextTarget(targetName: String, content: String): TargetInspectionResult {
         return inspectBytes(targetName, content.toByteArray(Charsets.UTF_8))
     }
 
-    fun inspectBytes(targetName: String, bytes: ByteArray): TargetInspectionResult {
-        val sha256 = computeSha256(bytes)
+    fun inspectBytes(
+        targetName: String,
+        bytes: ByteArray,
+        totalSizeBytes: Long = bytes.size.toLong(),
+        sha256Override: String? = null
+    ): TargetInspectionResult {
+        val sha256 = sha256Override ?: computeSha256(bytes)
         val format = detectFormat(targetName, bytes)
         val magicHex = bytes.take(8).joinToString(" ") { "%02X".format(it) }.ifEmpty { "00" }
-        val headerSummary = buildHeaderSummary(format, bytes)
+        val headerSummary = buildHeaderSummary(format, bytes, totalSizeBytes)
         val entropy = computeShannonEntropy(bytes)
         val strings = extractPrintableStrings(bytes)
         val hexPreview = formatHexDump(bytes.take(256).toByteArray())
@@ -57,7 +83,7 @@ object InspectionEngine {
         return TargetInspectionResult(
             targetName = targetName,
             format = format,
-            sizeBytes = bytes.size.toLong(),
+            sizeBytes = totalSizeBytes,
             sha256 = sha256,
             magicHex = magicHex,
             headerSummary = headerSummary,
@@ -117,10 +143,11 @@ object InspectionEngine {
         }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
     }
 
-    private fun computeSha256(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return digest.joinToString("") { "%02x".format(it) }
-    }
+    private fun computeSha256(bytes: ByteArray): String =
+        toHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+    private fun toHex(digest: ByteArray): String =
+        digest.joinToString("") { "%02x".format(it) }
 
     private fun detectFormat(name: String, bytes: ByteArray): TargetFormat {
         if (bytes.size >= 4) {
@@ -160,20 +187,20 @@ object InspectionEngine {
         }
     }
 
-    private fun buildHeaderSummary(format: TargetFormat, bytes: ByteArray): String = when (format) {
+    private fun buildHeaderSummary(format: TargetFormat, bytes: ByteArray, totalSizeBytes: Long): String = when (format) {
         TargetFormat.ELF64 -> {
             val bits = if (bytes.getOrNull(4)?.toInt() == 2) "64-bit" else "32-bit"
             val endian = if (bytes.getOrNull(5)?.toInt() == 1) "Little-Endian" else "Big-Endian"
-            "ELF Executable/Shared Object ($bits, $endian, ${bytes.size} bytes)"
+            "ELF Executable/Shared Object ($bits, $endian, $totalSizeBytes bytes)"
         }
-        TargetFormat.PE32_PLUS -> "Windows PE/MZ Portable Executable (${bytes.size} bytes)"
-        TargetFormat.APK_DEX -> "Android DEX / ZIP Archive Container (${bytes.size} bytes)"
-        TargetFormat.MACH_O -> "Apple Mach-O Binary (${bytes.size} bytes)"
-        TargetFormat.WASM -> "WebAssembly Binary Module (${bytes.size} bytes)"
-        TargetFormat.RUST_SRC -> "Rust Source Module (${bytes.size} bytes, ${bytes.toString(Charsets.UTF_8).lines().size} lines)"
-        TargetFormat.JSON -> "JSON Structured Document (${bytes.size} bytes)"
-        TargetFormat.TEXT -> "UTF-8 Source/Text Artifact (${bytes.size} bytes)"
-        TargetFormat.BINARY -> "Opaque Binary Blob (${bytes.size} bytes)"
+        TargetFormat.PE32_PLUS -> "Windows PE/MZ Portable Executable ($totalSizeBytes bytes)"
+        TargetFormat.APK_DEX -> "Android DEX / ZIP Archive Container ($totalSizeBytes bytes)"
+        TargetFormat.MACH_O -> "Apple Mach-O Binary ($totalSizeBytes bytes)"
+        TargetFormat.WASM -> "WebAssembly Binary Module ($totalSizeBytes bytes)"
+        TargetFormat.RUST_SRC -> "Rust Source Module ($totalSizeBytes bytes, ${bytes.toString(Charsets.UTF_8).lines().size} lines)"
+        TargetFormat.JSON -> "JSON Structured Document ($totalSizeBytes bytes)"
+        TargetFormat.TEXT -> "UTF-8 Source/Text Artifact ($totalSizeBytes bytes)"
+        TargetFormat.BINARY -> "Opaque Binary Blob ($totalSizeBytes bytes)"
     }
 
     private fun computeShannonEntropy(bytes: ByteArray): Double {
