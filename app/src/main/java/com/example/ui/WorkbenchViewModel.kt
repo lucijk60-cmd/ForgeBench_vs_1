@@ -195,9 +195,10 @@ class WorkbenchViewModel(
     fun createSampleSession(presetName: String, fileName: String, content: String) {
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.TARGET_MGMT
-            val inspection = InspectionEngine.inspectTextTarget(fileName, content)
+            val target = sessionEngine.inspectText(fileName, content)
+            val inspection = target.inspection ?: return@launch
             _currentInspection.value = inspection
-            persistNewSessionAndEvidence(presetName, inspection)
+            persistNewSessionAndEvidence(presetName, target, inspection)
         }
     }
 
@@ -205,10 +206,11 @@ class WorkbenchViewModel(
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
             try {
-                val inspection = InspectionEngine.inspectUri(contentResolver, uri)
+                val target = sessionEngine.inspectUri(contentResolver, uri)
+                val inspection = target.inspection ?: return@launch
                 _currentInspection.value = inspection
                 val sessionName = inspection.targetName.substringBeforeLast('.').ifBlank { "Imported Target" }
-                persistNewSessionAndEvidence(sessionName, inspection)
+                persistNewSessionAndEvidence(sessionName, target, inspection)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -220,22 +222,20 @@ class WorkbenchViewModel(
 
     private suspend fun persistNewSessionAndEvidence(
         sessionName: String,
+        target: OriginalTarget,
         inspection: TargetInspectionResult
     ) {
-        val result = repository.createSession(
+        val result = sessionEngine.targetManager.registerTargetSession(
             userId = currentUserId,
             name = sessionName,
-            targetName = inspection.targetName,
-            targetFormat = inspection.format,
-            targetSha256 = inspection.sha256,
-            targetSizeBytes = inspection.sizeBytes,
+            target = target,
             workspaceLabel = "workspace/${inspection.targetName.lowercase().replace(' ', '_')}",
             summary = "${inspection.headerSummary} | Entropy: ${inspection.shannonEntropy} bits/byte"
         )
         result.onSuccess { newId ->
             _selectedSessionId.value = newId
             if (currentSettings().autoRecordEvidence) {
-                repository.appendEvidence(
+                sessionEngine.recordEvidence(
                     userId = currentUserId,
                     sessionId = newId,
                     toolModule = "verify.rs",
@@ -245,7 +245,7 @@ class WorkbenchViewModel(
                     digest = inspection.sha256,
                     severity = EvidenceSeverity.PASS
                 )
-                repository.appendEvidence(
+                sessionEngine.recordEvidence(
                     userId = currentUserId,
                     sessionId = newId,
                     toolModule = "program.rs",
@@ -272,22 +272,22 @@ class WorkbenchViewModel(
         }
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
-            val inspection = _currentInspection.value ?: InspectionEngine.inspectTextTarget(
+            val inspection = _currentInspection.value ?: sessionEngine.inspectText(
                 session.targetName,
                 session.reconstructedCode.ifBlank { "// Target: ${session.targetName}\n// SHA-256: ${session.targetSha256}\nfn main() { println!(\"${session.name}\"); }" }
-            )
+            ).inspection ?: return@launch
             _currentInspection.value = inspection
-            repository.updateSession(
+            sessionEngine.projectState.transitionPhase(
                 userId = currentUserId,
                 sessionId = session.id,
-                updates = mapOf(
-                    "projectPhase" to ProjectPhase.INSPECTING.wireName,
-                    "activeTool" to "deep.rs",
+                phase = ProjectPhase.INSPECTING,
+                activeTool = "deep.rs",
+                extraUpdates = mapOf(
                     "summary" to "${inspection.headerSummary} | Entropy: ${inspection.shannonEntropy} bits/byte"
                 )
             )
             if (currentSettings().autoRecordEvidence) {
-                repository.appendEvidence(
+                sessionEngine.recordEvidence(
                     userId = currentUserId,
                     sessionId = session.id,
                     toolModule = "native.rs",
@@ -319,7 +319,7 @@ class WorkbenchViewModel(
         )
         res.onSuccess { resp ->
             _renderStatus.value = "Worker ${resp.workerId}: ${resp.report}"
-            repository.appendEvidence(
+            sessionEngine.recordEvidence(
                 userId = currentUserId,
                 sessionId = sessionId,
                 toolModule = "render_worker",
@@ -347,20 +347,25 @@ class WorkbenchViewModel(
         rebuildJob = viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.REBUILD_WORKFLOW
             _aiStreamState.value = AiStreamState.Loading
-            repository.updateSession(
+            sessionEngine.projectState.transitionPhase(
                 userId = currentUserId,
                 sessionId = session.id,
-                updates = mapOf(
-                    "projectPhase" to ProjectPhase.RECONSTRUCTING.wireName,
-                    "activeTool" to "providers.rs"
-                )
+                phase = ProjectPhase.RECONSTRUCTING,
+                activeTool = "providers.rs"
             )
             val preferFastLite = currentSettings().preferredModel == "gemini-3.5-flash-lite"
             try {
                 var latestCode = ""
-                aiProvider.streamReconstruction(
+                val original = OriginalTarget(
+                    name = session.targetName,
+                    format = session.parsedFormat,
+                    sizeBytes = session.targetSizeBytes,
+                    sha256 = session.targetSha256,
+                    inspection = _currentInspection.value
+                )
+                sessionEngine.coordinateRebuild(
                     session = session,
-                    inspection = _currentInspection.value,
+                    original = original,
                     changeRequest = changeRequest,
                     preferFastLite = preferFastLite
                 ).collect { chunked ->
@@ -369,18 +374,14 @@ class WorkbenchViewModel(
                 }
 
                 _aiStreamState.value = AiStreamState.Success(latestCode)
-                repository.updateSession(
+                sessionEngine.workspace.saveReconstructedArtifact(
                     userId = currentUserId,
                     sessionId = session.id,
-                    updates = mapOf(
-                        "projectPhase" to ProjectPhase.CHECKING.wireName,
-                        "activeTool" to "mod.rs",
-                        "reconstructedCode" to latestCode.take(32000),
-                        "summary" to "AI reconstruction complete (${latestCode.lines().size} lines)"
-                    )
+                    code = latestCode,
+                    summary = "AI reconstruction complete (${latestCode.lines().size} lines)"
                 )
                 if (currentSettings().autoRecordEvidence) {
-                    repository.appendEvidence(
+                    sessionEngine.recordEvidence(
                         userId = currentUserId,
                         sessionId = session.id,
                         toolModule = "providers.rs",
@@ -399,10 +400,11 @@ class WorkbenchViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "AI rebuild failed", e)
                 _aiStreamState.value = AiStreamState.Error(e.localizedMessage ?: "AI reconstruction failed.")
-                repository.updateSession(
+                sessionEngine.projectState.transitionPhase(
                     userId = currentUserId,
                     sessionId = session.id,
-                    updates = mapOf("projectPhase" to ProjectPhase.FAILED.wireName)
+                    phase = ProjectPhase.FAILED,
+                    activeTool = "mod.rs"
                 )
             }
         }
@@ -420,16 +422,22 @@ class WorkbenchViewModel(
         }
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.BUILD_CHECKS
-            val (localStatus, localReport) = InspectionEngine.runBuildCheck(_currentInspection.value, code)
+            val original = OriginalTarget(
+                name = session.targetName,
+                format = session.parsedFormat,
+                sizeBytes = session.targetSizeBytes,
+                sha256 = session.targetSha256,
+                inspection = _currentInspection.value
+            )
+            val (localStatus, localReport) = sessionEngine.runBuildChecks(original, code)
 
             var finalReport = localReport
             var finalStatus = localStatus
 
-            // Run structured AI parity audit if code is non-empty
             if (code.isNotBlank()) {
                 try {
                     val preferFastLite = currentSettings().preferredModel == "gemini-3.5-flash-lite"
-                    val aiAudit = aiProvider.runStructuredBuildAudit(session, code, preferFastLite)
+                    val aiAudit = sessionEngine.rebuildWorkflow.aiProviders.auditBuild(session, code, preferFastLite)
                     finalReport = buildString {
                         appendLine(localReport)
                         appendLine("5. AI Parity Audit (${aiAudit.verdict}, ${aiAudit.confidenceScore}% confidence): ${aiAudit.paritySummary}")
@@ -446,7 +454,6 @@ class WorkbenchViewModel(
                 }
             }
 
-            // Optional Render remote build check
             val renderUrl = currentSettings().renderBackendUrl
             if (renderUrl.isNotBlank() && code.isNotBlank()) {
                 renderBridge.dispatchBuildCheck(
@@ -466,18 +473,18 @@ class WorkbenchViewModel(
             }
 
             val nextPhase = if (finalStatus == BuildCheckStatus.PASSED) ProjectPhase.VERIFIED else ProjectPhase.FAILED
-            repository.updateSession(
+            sessionEngine.projectState.transitionPhase(
                 userId = currentUserId,
                 sessionId = session.id,
-                updates = mapOf(
-                    "projectPhase" to nextPhase.wireName,
-                    "activeTool" to "testing.rs",
+                phase = nextPhase,
+                activeTool = "testing.rs",
+                extraUpdates = mapOf(
                     "buildCheckStatus" to finalStatus.wireName,
                     "buildCheckReport" to finalReport.take(4000)
                 )
             )
             if (currentSettings().autoRecordEvidence) {
-                repository.appendEvidence(
+                sessionEngine.recordEvidence(
                     userId = currentUserId,
                     sessionId = session.id,
                     toolModule = "testing.rs",
@@ -556,7 +563,7 @@ class WorkbenchViewModel(
     ) {
         viewModelScope.launch {
             _selectedDiagramNode.value = DiagramNodeId.SETTINGS
-            repository.saveSettings(
+            sessionEngine.settings.save(
                 userId = currentUserId,
                 preferredModel = preferredModel,
                 thinkingDepth = thinkingDepth,
