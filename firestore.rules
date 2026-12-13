@@ -1,0 +1,182 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTargetFormat(fmt) {
+      return fmt in ['ELF64', 'PE32+', 'APK_DEX', 'MACH_O', 'WASM', 'RUST_SRC', 'JSON', 'TEXT', 'BINARY'];
+    }
+
+    function isValidProjectPhase(phase) {
+      return phase in ['IDLE', 'INSPECTING', 'RECONSTRUCTING', 'CHECKING', 'VERIFIED', 'FAILED'];
+    }
+
+    function isValidBuildCheckStatus(status) {
+      return status in ['PENDING', 'PASSED', 'FAILED'];
+    }
+
+    function isValidWorkflowSession(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+             data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 120 &&
+             data.targetFormat is string && isValidTargetFormat(data.targetFormat) &&
+             data.targetSha256 is string && data.targetSha256.size() <= 128 &&
+             data.targetSizeBytes is int && data.targetSizeBytes >= 0 &&
+             data.projectPhase is string && isValidProjectPhase(data.projectPhase) &&
+             data.workspaceLabel is string && data.workspaceLabel.size() <= 120 &&
+             data.activeTool is string && data.activeTool.size() <= 64 &&
+             data.summary is string && data.summary.size() <= 2000 &&
+             data.reconstructedCode is string && data.reconstructedCode.size() <= 32000 &&
+             data.buildCheckStatus is string && isValidBuildCheckStatus(data.buildCheckStatus) &&
+             data.buildCheckReport is string && data.buildCheckReport.size() <= 4000;
+    }
+
+    function isValidEvidenceCategory(cat) {
+      return cat in ['FORMAT_PARSE', 'FILE_ANALYSIS', 'DISASSEMBLY', 'AI_REBUILD', 'BUILD_CHECK', 'CLI_DISPATCH', 'RENDER_SYNC'];
+    }
+
+    function isValidSeverity(sev) {
+      return sev in ['INFO', 'PASS', 'WARN', 'FAIL'];
+    }
+
+    function isValidEvidenceEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.sessionId is string && isValidId(data.sessionId) &&
+             data.toolModule is string && data.toolModule.size() >= 1 && data.toolModule.size() <= 64 &&
+             data.category is string && isValidEvidenceCategory(data.category) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+             data.detail is string && data.detail.size() <= 8000 &&
+             data.digest is string && data.digest.size() <= 128 &&
+             data.severity is string && isValidSeverity(data.severity);
+    }
+
+    function isValidWorkbenchSettings(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.preferredModel is string && data.preferredModel in ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] &&
+             data.thinkingDepth is string && data.thinkingDepth in ['LOW', 'MINIMAL'] &&
+             data.renderBackendUrl is string && data.renderBackendUrl.size() <= 500 &&
+             data.githubRepoSlug is string && data.githubRepoSlug.size() <= 200 &&
+             data.autoRecordEvidence is bool;
+    }
+
+    match /users/{userId}/sessions/{sessionId} {
+      allow get, list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(sessionId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'targetName', 'targetFormat', 'targetSha256',
+                         'targetSizeBytes', 'projectPhase', 'workspaceLabel', 'activeTool',
+                         'summary', 'reconstructedCode', 'buildCheckStatus', 'buildCheckReport',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'targetName', 'targetFormat', 'targetSha256',
+                         'targetSizeBytes', 'projectPhase', 'workspaceLabel', 'activeTool',
+                         'summary', 'reconstructedCode', 'buildCheckStatus', 'buildCheckReport',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidWorkflowSession(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(sessionId) &&
+                       isValidWorkflowSession(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'targetName', 'targetFormat', 'targetSha256',
+                         'targetSizeBytes', 'projectPhase', 'workspaceLabel', 'activeTool',
+                         'summary', 'reconstructedCode', 'buildCheckStatus', 'buildCheckReport',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(sessionId);
+    }
+
+    match /users/{userId}/evidence/{entryId} {
+      allow get, list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(entryId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'sessionId', 'toolModule', 'category',
+                         'title', 'detail', 'digest', 'severity',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'sessionId', 'toolModule', 'category',
+                         'title', 'detail', 'digest', 'severity',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidEvidenceEntry(incoming(), userId) &&
+                       exists(/databases/$(database)/documents/users/$(userId)/sessions/$(incoming().sessionId));
+
+      // Evidence ledger entries are append-only/immutable to preserve audit integrity
+      allow update: if false;
+
+      allow delete: if isOwner(userId) && isValidId(entryId);
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get, list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(settingId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'preferredModel', 'thinkingDepth',
+                         'renderBackendUrl', 'githubRepoSlug', 'autoRecordEvidence',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'preferredModel', 'thinkingDepth',
+                         'renderBackendUrl', 'githubRepoSlug', 'autoRecordEvidence',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidWorkbenchSettings(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(settingId) &&
+                       isValidWorkbenchSettings(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'preferredModel', 'thinkingDepth',
+                         'renderBackendUrl', 'githubRepoSlug', 'autoRecordEvidence',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(settingId);
+    }
+  }
+}

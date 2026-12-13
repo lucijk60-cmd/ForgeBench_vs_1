@@ -1,0 +1,6 @@
+{
+  "name": "ForgeBench",
+  "description": "Binary inspection, evidence ledger, and AI-powered reconstruction workbench with Firebase cloud sync and GitHub Actions CI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

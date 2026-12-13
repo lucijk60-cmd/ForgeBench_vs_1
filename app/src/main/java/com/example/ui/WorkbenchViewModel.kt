@@ -1,0 +1,564 @@
+package com.example.ui
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.AiReconstructionProvider
+import com.example.data.FirestoreRepository
+import com.example.data.RenderBridgeClient
+import com.example.data.RenderBuildCheckRequest
+import com.example.data.RenderInspectRequest
+import com.example.engine.CliAction
+import com.example.engine.CliDispatcher
+import com.example.engine.InspectionEngine
+import com.example.model.BuildCheckStatus
+import com.example.model.CliLine
+import com.example.model.DiagramNodeId
+import com.example.model.EvidenceCategory
+import com.example.model.EvidenceEntry
+import com.example.model.EvidenceSeverity
+import com.example.model.ProjectPhase
+import com.example.model.TargetFormat
+import com.example.model.TargetInspectionResult
+import com.example.model.WorkbenchDestination
+import com.example.model.WorkbenchSettings
+import com.example.model.WorkflowSession
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val TAG = "WorkbenchVM"
+private const val STOP_TIMEOUT_MILLIS = 5000L
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}
+
+sealed interface AiStreamState {
+    data object Idle : AiStreamState
+    data object Loading : AiStreamState
+    data class Streaming(val text: String) : AiStreamState
+    data class Success(val text: String) : AiStreamState
+    data class Error(val message: String) : AiStreamState
+}
+
+class WorkbenchViewModel(
+    private val repository: FirestoreRepository,
+    private val aiProvider: AiReconstructionProvider,
+    private val renderBridge: RenderBridgeClient,
+    private val currentUserId: String
+) : ViewModel() {
+
+    val sessionsState: StateFlow<UiState<List<WorkflowSession>>> = repository.observeSessions(currentUserId)
+        .map<List<WorkflowSession>, UiState<List<WorkflowSession>>> { UiState.Success(it) }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing sessions", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load workflow sessions"))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
+
+    val evidenceState: StateFlow<UiState<List<EvidenceEntry>>> = repository.observeEvidence(currentUserId)
+        .map<List<EvidenceEntry>, UiState<List<EvidenceEntry>>> { UiState.Success(it) }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing evidence", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load evidence ledger"))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
+
+    val settingsState: StateFlow<UiState<WorkbenchSettings>> = repository.observeSettings(currentUserId)
+        .map<WorkbenchSettings?, UiState<WorkbenchSettings>> { loaded ->
+            UiState.Success(
+                loaded ?: WorkbenchSettings(
+                    userId = currentUserId,
+                    preferredModel = "gemini-4-hydrogen",
+                    thinkingDepth = "LOW",
+                    renderBackendUrl = "",
+                    githubRepoSlug = "",
+                    autoRecordEvidence = true
+                )
+            )
+        }
+        .catch { error ->
+            val firestoreError = generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing settings", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load settings"))
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
+
+    private val _selectedSessionId = MutableStateFlow<String?>(null)
+    val selectedSessionId: StateFlow<String?> = _selectedSessionId.asStateFlow()
+
+    private val _selectedDiagramNode = MutableStateFlow(DiagramNodeId.SESSION)
+    val selectedDiagramNode: StateFlow<DiagramNodeId> = _selectedDiagramNode.asStateFlow()
+
+    private val _currentInspection = MutableStateFlow<TargetInspectionResult?>(null)
+    val currentInspection: StateFlow<TargetInspectionResult?> = _currentInspection.asStateFlow()
+
+    private val _aiStreamState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
+    val aiStreamState: StateFlow<AiStreamState> = _aiStreamState.asStateFlow()
+
+    private val _cliHistory = MutableStateFlow<List<CliLine>>(
+        listOf(
+            CliLine(
+                id = 1L,
+                prompt = "forge --version",
+                output = "ForgeBench Workflow Engine v1.0 (session.rs | deep.rs | providers.rs | testing.rs)\nType 'help' for interactive commands."
+            )
+        )
+    )
+    val cliHistory: StateFlow<List<CliLine>> = _cliHistory.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val _renderStatus = MutableStateFlow<String>("Not checked")
+    val renderStatus: StateFlow<String> = _renderStatus.asStateFlow()
+
+    private var rebuildJob: Job? = null
+
+    fun selectSession(sessionId: String) {
+        _selectedSessionId.value = sessionId
+    }
+
+    fun selectDiagramNode(node: DiagramNodeId) {
+        _selectedDiagramNode.value = node
+    }
+
+    fun clearBanner() {
+        _statusBanner.value = null
+    }
+
+    fun activeSession(): WorkflowSession? {
+        val list = (sessionsState.value as? UiState.Success)?.data.orEmpty()
+        val chosen = _selectedSessionId.value
+        return list.firstOrNull { it.id == chosen } ?: list.firstOrNull()
+    }
+
+    fun currentSettings(): WorkbenchSettings {
+        return (settingsState.value as? UiState.Success)?.data ?: WorkbenchSettings(userId = currentUserId)
+    }
+
+    fun createSampleSession(presetName: String, fileName: String, content: String) {
+        viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.TARGET_MGMT
+            val inspection = InspectionEngine.inspectTextTarget(fileName, content)
+            _currentInspection.value = inspection
+            persistNewSessionAndEvidence(presetName, inspection)
+        }
+    }
+
+    fun importAndInspectFile(contentResolver: ContentResolver, uri: Uri) {
+        viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
+            try {
+                val inspection = InspectionEngine.inspectUri(contentResolver, uri)
+                _currentInspection.value = inspection
+                val sessionName = inspection.targetName.substringBeforeLast('.').ifBlank { "Imported Target" }
+                persistNewSessionAndEvidence(sessionName, inspection)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "File import failed", e)
+                _statusBanner.value = "Failed to read file: ${e.localizedMessage ?: "Unknown error"}"
+            }
+        }
+    }
+
+    private suspend fun persistNewSessionAndEvidence(
+        sessionName: String,
+        inspection: TargetInspectionResult
+    ) {
+        val result = repository.createSession(
+            userId = currentUserId,
+            name = sessionName,
+            targetName = inspection.targetName,
+            targetFormat = inspection.format,
+            targetSha256 = inspection.sha256,
+            targetSizeBytes = inspection.sizeBytes,
+            workspaceLabel = "workspace/${inspection.targetName.lowercase().replace(' ', '_')}",
+            summary = "${inspection.headerSummary} | Entropy: ${inspection.shannonEntropy} bits/byte"
+        )
+        result.onSuccess { newId ->
+            _selectedSessionId.value = newId
+            if (currentSettings().autoRecordEvidence) {
+                repository.appendEvidence(
+                    userId = currentUserId,
+                    sessionId = newId,
+                    toolModule = "verify.rs",
+                    category = EvidenceCategory.FORMAT_PARSE,
+                    title = "Parsed ${inspection.targetName} (${inspection.format.wireName})",
+                    detail = "${inspection.headerSummary}\nMagic: ${inspection.magicHex}\nEntropy: ${inspection.shannonEntropy} bits/byte",
+                    digest = inspection.sha256,
+                    severity = EvidenceSeverity.PASS
+                )
+                repository.appendEvidence(
+                    userId = currentUserId,
+                    sessionId = newId,
+                    toolModule = "program.rs",
+                    category = EvidenceCategory.DISASSEMBLY,
+                    title = "Decoded ${inspection.disassembly.size} offsets",
+                    detail = inspection.disassembly.take(6).joinToString("\n") {
+                        "${it.offsetHex} ${it.mnemonic} ${it.operands}"
+                    },
+                    digest = inspection.sha256.take(24),
+                    severity = EvidenceSeverity.INFO
+                )
+            }
+            _statusBanner.value = "Session '${sessionName}' created and synced to Firestore."
+            syncRenderInspectIfConfigured(newId, inspection)
+        }.onFailure { err ->
+            _statusBanner.value = "Could not create session: ${err.localizedMessage ?: "Firestore error"}"
+        }
+    }
+
+    fun inspectActiveTargetAgain() {
+        val session = activeSession() ?: run {
+            _statusBanner.value = "Create or select a session first."
+            return
+        }
+        viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.INSPECTION_TOOLS
+            val inspection = _currentInspection.value ?: InspectionEngine.inspectTextTarget(
+                session.targetName,
+                session.reconstructedCode.ifBlank { "// Target: ${session.targetName}\n// SHA-256: ${session.targetSha256}\nfn main() { println!(\"${session.name}\"); }" }
+            )
+            _currentInspection.value = inspection
+            repository.updateSession(
+                userId = currentUserId,
+                sessionId = session.id,
+                updates = mapOf(
+                    "projectPhase" to ProjectPhase.INSPECTING.wireName,
+                    "activeTool" to "deep.rs",
+                    "summary" to "${inspection.headerSummary} | Entropy: ${inspection.shannonEntropy} bits/byte"
+                )
+            )
+            if (currentSettings().autoRecordEvidence) {
+                repository.appendEvidence(
+                    userId = currentUserId,
+                    sessionId = session.id,
+                    toolModule = "native.rs",
+                    category = EvidenceCategory.FILE_ANALYSIS,
+                    title = "Re-analyzed ${inspection.targetName}",
+                    detail = "Strings extracted: ${inspection.printableStrings.size}, Entropy: ${inspection.shannonEntropy}",
+                    digest = inspection.sha256,
+                    severity = EvidenceSeverity.INFO
+                )
+            }
+            syncRenderInspectIfConfigured(session.id, inspection)
+        }
+    }
+
+    private suspend fun syncRenderInspectIfConfigured(sessionId: String, inspection: TargetInspectionResult) {
+        val url = currentSettings().renderBackendUrl
+        if (url.isBlank()) return
+        val res = renderBridge.dispatchInspect(
+            url,
+            RenderInspectRequest(
+                sessionId = sessionId,
+                targetName = inspection.targetName,
+                targetFormat = inspection.format.wireName,
+                targetSha256 = inspection.sha256,
+                targetSizeBytes = inspection.sizeBytes,
+                magicHex = inspection.magicHex,
+                shannonEntropy = inspection.shannonEntropy
+            )
+        )
+        res.onSuccess { resp ->
+            _renderStatus.value = "Worker ${resp.workerId}: ${resp.report}"
+            repository.appendEvidence(
+                userId = currentUserId,
+                sessionId = sessionId,
+                toolModule = "render_worker",
+                category = EvidenceCategory.RENDER_SYNC,
+                title = "Render Worker Verified ${inspection.targetName}",
+                detail = resp.report,
+                digest = resp.verifiedDigest.ifBlank { inspection.sha256 },
+                severity = EvidenceSeverity.PASS
+            )
+        }.onFailure { err ->
+            _renderStatus.value = "Render sync failed: ${err.localizedMessage}"
+        }
+    }
+
+    fun runAiReconstruction(changeRequest: String) {
+        val session = activeSession() ?: run {
+            _statusBanner.value = "Create or select a session before running AI rebuild."
+            return
+        }
+        if (changeRequest.isBlank()) {
+            _statusBanner.value = "Enter a change request or reconstruction prompt."
+            return
+        }
+        rebuildJob?.cancel()
+        rebuildJob = viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.REBUILD_WORKFLOW
+            _aiStreamState.value = AiStreamState.Loading
+            repository.updateSession(
+                userId = currentUserId,
+                sessionId = session.id,
+                updates = mapOf(
+                    "projectPhase" to ProjectPhase.RECONSTRUCTING.wireName,
+                    "activeTool" to "providers.rs"
+                )
+            )
+            val preferFastLite = currentSettings().preferredModel == "gemini-3.5-flash-lite"
+            try {
+                var latestCode = ""
+                aiProvider.streamReconstruction(
+                    session = session,
+                    inspection = _currentInspection.value,
+                    changeRequest = changeRequest,
+                    preferFastLite = preferFastLite
+                ).collect { chunked ->
+                    latestCode = chunked
+                    _aiStreamState.value = AiStreamState.Streaming(chunked)
+                }
+
+                _aiStreamState.value = AiStreamState.Success(latestCode)
+                repository.updateSession(
+                    userId = currentUserId,
+                    sessionId = session.id,
+                    updates = mapOf(
+                        "projectPhase" to ProjectPhase.CHECKING.wireName,
+                        "activeTool" to "mod.rs",
+                        "reconstructedCode" to latestCode.take(32000),
+                        "summary" to "AI reconstruction complete (${latestCode.lines().size} lines)"
+                    )
+                )
+                if (currentSettings().autoRecordEvidence) {
+                    repository.appendEvidence(
+                        userId = currentUserId,
+                        sessionId = session.id,
+                        toolModule = "providers.rs",
+                        category = EvidenceCategory.AI_REBUILD,
+                        title = "AI Rebuild: ${changeRequest.take(60)}",
+                        detail = latestCode.take(2000),
+                        digest = session.targetSha256.take(24),
+                        severity = EvidenceSeverity.PASS
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                Log.e(TAG, "AI rebuild timed out", e)
+                _aiStreamState.value = AiStreamState.Error("AI reconstruction timed out. Please try again.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI rebuild failed", e)
+                _aiStreamState.value = AiStreamState.Error(e.localizedMessage ?: "AI reconstruction failed.")
+                repository.updateSession(
+                    userId = currentUserId,
+                    sessionId = session.id,
+                    updates = mapOf("projectPhase" to ProjectPhase.FAILED.wireName)
+                )
+            }
+        }
+    }
+
+    fun runBuildChecks() {
+        val session = activeSession() ?: run {
+            _statusBanner.value = "Select a session first."
+            return
+        }
+        val code = when (val ai = _aiStreamState.value) {
+            is AiStreamState.Success -> ai.text
+            is AiStreamState.Streaming -> ai.text
+            else -> session.reconstructedCode
+        }
+        viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.BUILD_CHECKS
+            val (localStatus, localReport) = InspectionEngine.runBuildCheck(_currentInspection.value, code)
+
+            var finalReport = localReport
+            var finalStatus = localStatus
+
+            // Run structured AI parity audit if code is non-empty
+            if (code.isNotBlank()) {
+                try {
+                    val preferFastLite = currentSettings().preferredModel == "gemini-3.5-flash-lite"
+                    val aiAudit = aiProvider.runStructuredBuildAudit(session, code, preferFastLite)
+                    finalReport = buildString {
+                        appendLine(localReport)
+                        appendLine("5. AI Parity Audit (${aiAudit.verdict}, ${aiAudit.confidenceScore}% confidence): ${aiAudit.paritySummary}")
+                        aiAudit.findings.take(4).forEach { f -> appendLine("   • $f") }
+                    }.trim()
+                    if (aiAudit.verdict == "FAILED" && localStatus == BuildCheckStatus.PASSED) {
+                        finalStatus = BuildCheckStatus.FAILED
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "AI build audit skipped/failed, keeping local checks", e)
+                    finalReport = "$localReport\n5. AI Parity Audit note: ${e.localizedMessage ?: "Skipped"}"
+                }
+            }
+
+            // Optional Render remote build check
+            val renderUrl = currentSettings().renderBackendUrl
+            if (renderUrl.isNotBlank() && code.isNotBlank()) {
+                renderBridge.dispatchBuildCheck(
+                    renderUrl,
+                    RenderBuildCheckRequest(
+                        sessionId = session.id,
+                        targetName = session.targetName,
+                        targetSha256 = session.targetSha256,
+                        reconstructedCode = code.take(16000)
+                    )
+                ).onSuccess { resp ->
+                    finalReport += "\n6. Render Worker Check: ${if (resp.passed) "PASS" else "FAIL"} (${resp.parityScore}% parity) — ${resp.summary}"
+                    _renderStatus.value = "Build check synced via Render (${resp.parityScore}%)"
+                }.onFailure { err ->
+                    finalReport += "\n6. Render Worker Check: Unavailable (${err.localizedMessage})"
+                }
+            }
+
+            val nextPhase = if (finalStatus == BuildCheckStatus.PASSED) ProjectPhase.VERIFIED else ProjectPhase.FAILED
+            repository.updateSession(
+                userId = currentUserId,
+                sessionId = session.id,
+                updates = mapOf(
+                    "projectPhase" to nextPhase.wireName,
+                    "activeTool" to "testing.rs",
+                    "buildCheckStatus" to finalStatus.wireName,
+                    "buildCheckReport" to finalReport.take(4000)
+                )
+            )
+            if (currentSettings().autoRecordEvidence) {
+                repository.appendEvidence(
+                    userId = currentUserId,
+                    sessionId = session.id,
+                    toolModule = "testing.rs",
+                    category = EvidenceCategory.BUILD_CHECK,
+                    title = "Build Check: ${finalStatus.label}",
+                    detail = finalReport,
+                    digest = session.targetSha256.take(24),
+                    severity = if (finalStatus == BuildCheckStatus.PASSED) EvidenceSeverity.PASS else EvidenceSeverity.FAIL
+                )
+            }
+            _statusBanner.value = "Build check finished: ${finalStatus.label}"
+        }
+    }
+
+    fun executeCliCommand(
+        rawCommand: String,
+        onNavigate: (WorkbenchDestination) -> Unit
+    ) {
+        val evidenceCount = (evidenceState.value as? UiState.Success)?.data?.size ?: 0
+        val action = CliDispatcher.dispatch(rawCommand, activeSession(), _currentInspection.value, evidenceCount)
+        when (action) {
+            is CliAction.Output -> appendCli(rawCommand, action.text, action.isError)
+            CliAction.RunInspect -> {
+                appendCli(rawCommand, "Dispatching deep.rs + verify.rs + native.rs...")
+                inspectActiveTargetAgain()
+            }
+            CliAction.RunBuildCheck -> {
+                appendCli(rawCommand, "Dispatching testing.rs build verification...")
+                runBuildChecks()
+            }
+            is CliAction.RunRebuild -> {
+                appendCli(rawCommand, "Dispatching mod.rs -> providers.rs: \"${action.instruction}\"")
+                runAiReconstruction(action.instruction)
+                onNavigate(WorkbenchDestination.REBUILD)
+            }
+            CliAction.PingRender -> {
+                appendCli(rawCommand, "Pinging Render backend bridge...")
+                pingRenderBackend()
+            }
+        }
+    }
+
+    private fun appendCli(prompt: String, output: String, isError: Boolean = false) {
+        _cliHistory.update { current ->
+            (current + CliLine(System.currentTimeMillis(), prompt, output, isError)).takeLast(40)
+        }
+    }
+
+    fun pingRenderBackend() {
+        val url = currentSettings().renderBackendUrl
+        if (url.isBlank()) {
+            _renderStatus.value = "No Render URL configured"
+            _statusBanner.value = "Enter your Render.com HTTPS URL in Settings first."
+            return
+        }
+        viewModelScope.launch {
+            _renderStatus.value = "Connecting..."
+            renderBridge.ping(url)
+                .onSuccess { health ->
+                    _renderStatus.value = "Online (${health.service}, uptime ${health.uptimeSeconds.toInt()}s)"
+                    _statusBanner.value = "Connected to Render backend: ${health.service}"
+                }
+                .onFailure { err ->
+                    _renderStatus.value = "Offline / Error: ${err.localizedMessage ?: "Unreachable"}"
+                    _statusBanner.value = "Render ping failed: ${err.localizedMessage}"
+                }
+        }
+    }
+
+    fun saveSettings(
+        preferredModel: String,
+        thinkingDepth: String,
+        renderBackendUrl: String,
+        githubRepoSlug: String,
+        autoRecordEvidence: Boolean
+    ) {
+        viewModelScope.launch {
+            _selectedDiagramNode.value = DiagramNodeId.SETTINGS
+            repository.saveSettings(
+                userId = currentUserId,
+                preferredModel = preferredModel,
+                thinkingDepth = thinkingDepth,
+                renderBackendUrl = renderBackendUrl,
+                githubRepoSlug = githubRepoSlug,
+                autoRecordEvidence = autoRecordEvidence
+            ).onSuccess {
+                _statusBanner.value = "Settings saved to Firestore."
+            }.onFailure { err ->
+                _statusBanner.value = "Failed to save settings: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        viewModelScope.launch {
+            repository.deleteSession(currentUserId, sessionId).onSuccess {
+                if (_selectedSessionId.value == sessionId) {
+                    _selectedSessionId.value = null
+                }
+                _statusBanner.value = "Session deleted."
+            }
+        }
+    }
+
+    fun deleteEvidence(entryId: String) {
+        viewModelScope.launch {
+            repository.deleteEvidence(currentUserId, entryId)
+        }
+    }
+}
