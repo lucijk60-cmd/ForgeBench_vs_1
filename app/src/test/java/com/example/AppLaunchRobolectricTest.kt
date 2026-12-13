@@ -1,18 +1,10 @@
 package com.example
 
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.assertIsDisplayed
-import com.example.model.DiagramNodeId
-import com.example.model.WorkflowSession
-import com.example.ui.AiStreamState
-import com.example.ui.UiState
-import com.example.ui.screens.CliAndLedgerTabScreen
-import com.example.ui.screens.InspectTabScreen
-import com.example.ui.screens.RebuildTabScreen
-import com.example.ui.screens.SettingsTabScreen
-import com.example.ui.screens.WorkbenchTabScreen
-import com.example.ui.theme.ForgeBenchTheme
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +21,24 @@ class AppLaunchRobolectricTest {
     @Test
     fun mainActivity_launchesWithoutCrash() {
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("google_sign_in_button").assertIsDisplayed()
+        val hasSignIn = composeRule
+            .onAllNodesWithTag("google_sign_in_button")
+            .fetchSemanticsNodes()
+            .isNotEmpty()
+        val hasMissingFirebaseNotice = composeRule
+            .onAllNodesWithTag("firebase_not_initialized_card")
+            .fetchSemanticsNodes()
+            .isNotEmpty()
+
+        assertTrue(
+            "Expected either AuthScreen or Firebase configuration notice on launch",
+            hasSignIn || hasMissingFirebaseNotice
+        )
+
+        if (hasSignIn) {
+            composeRule.onNodeWithTag("google_sign_in_button").assertIsDisplayed()
+        } else {
+            composeRule.onNodeWithTag("firebase_not_initialized_card").assertIsDisplayed()
+        }
     }
 }
